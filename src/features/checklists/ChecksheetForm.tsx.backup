@@ -1,0 +1,510 @@
+import React, { useEffect, useState } from 'react';
+import { X, Save, Send, AlertCircle, Plus, Trash2 } from 'lucide-react';
+import { getChecklistTemplate, getJobStageChecklist, saveJobStageChecklist, submitJobStageChecklist } from '@/features/operator/api';
+import { ChecklistRuntime } from '@/types/checklist';
+import ChecksheetGrid from './ChecksheetGrid';
+
+interface ChecksheetFormProps {
+    jobStageId: number;
+    stageCode?: string;
+    isOpen: boolean;
+    onClose: () => void;
+    onSuccess: () => void;
+}
+
+const ChecksheetForm: React.FC<ChecksheetFormProps> = ({ jobStageId, stageCode, isOpen, onClose, onSuccess }) => {
+    const [loading, setLoading] = useState(true);
+    const [template, setTemplate] = useState<any>(null);
+    const [entry, setEntry] = useState<ChecklistRuntime | null>(null);
+    const [formData, setFormData] = useState<Record<string, any>>({});
+    const [error, setError] = useState<string | null>(null);
+    const [saving, setSaving] = useState(false);
+
+    useEffect(() => {
+        if (isOpen && jobStageId) {
+            loadData();
+        }
+    }, [isOpen, jobStageId]);
+
+    const loadData = async () => {
+        setLoading(true);
+        setError(null);
+        try {
+            // 1. Fetch Entry (creates Draft if needed)
+            const entryData = await getJobStageChecklist(jobStageId);
+            setEntry(entryData);
+
+            // 2. Fetch Template
+            if (entryData.template_key) {
+                const templateData = await getChecklistTemplate(entryData.template_key);
+                setTemplate(templateData);
+            } else {
+                setError("No template key found in checklist entry.");
+            }
+
+            // 3. Parse Snapshot
+            if (entryData.snapshot_json) {
+                const parsed = typeof entryData.snapshot_json === 'string'
+                    ? JSON.parse(entryData.snapshot_json)
+                    : entryData.snapshot_json;
+                setFormData(parsed || {});
+            }
+
+        } catch (err: any) {
+            console.error("Failed to load checksheet", err);
+            setError(err.message || "Failed to load checksheet");
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    const handleFieldChange = (key: string, value: any) => {
+        setFormData(prev => ({ ...prev, [key]: value }));
+    };
+
+    const handleSubmit = async (isDraft: boolean) => {
+        setSaving(true);
+        setError(null);
+        try {
+            if (isDraft) {
+                await saveJobStageChecklist(jobStageId, formData);
+            } else {
+                await submitJobStageChecklist(jobStageId, formData);
+            }
+            onSuccess();
+            onClose();
+        } catch (err: any) {
+            console.error("Failed to save/submit", err);
+            // Handle validation errors from backend
+            if (err.response?.data?.errors) {
+                setError("Validation Failed: " + err.response.data.errors.join(", "));
+            } else {
+                setError(err.message || "Failed to save operation");
+            }
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    // Scope Helper
+    const isFieldInScope = (fieldKey: string) => {
+        // If not shared or no scope info, all fields might be allowed (or default behavior)
+        if (!entry?.scope?.is_shared) return true;
+        if (entry.scope.prefix && Array.isArray(entry.scope.prefix)) {
+            return entry.scope.prefix.some(p => fieldKey.startsWith(p));
+        }
+        return true;
+    };
+
+    const isGlobalReadOnly = entry?.status === 'SUBMITTED' || entry?.status === 'VERIFIED';
+
+    // Check if CURRENT STAGE scope is submitted
+    const isScopeSubmitted = () => {
+        if (!entry?.scope?.is_shared) return false;
+        // Check local formData metadata
+        if (formData?._scope_progress && stageCode) {
+            return formData._scope_progress[stageCode] === 'SUBMITTED';
+        }
+        return false;
+    };
+    const scopeSubmitted = isScopeSubmitted();
+
+    // For shared checksheets: allow editing if scope not submitted (each stage edits independently)
+    // For normal checksheets: allow editing if not globally read-only
+    const canEdit = entry?.scope?.is_shared
+        ? !scopeSubmitted  // Shared: each stage can edit until its scope is submitted
+        : !isGlobalReadOnly;  // Normal: edit until overall status is SUBMITTED/VERIFIED
+
+    // Render Logic
+    if (!isOpen) return null;
+
+    return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
+            <div className="bg-white rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col shadow-2xl">
+                {/* Header */}
+                <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50/50 rounded-t-2xl">
+                    <div>
+                        <h2 className="text-xl font-bold text-slate-800">
+                            {template?.name || "Checksheet"}
+                        </h2>
+                        <div className="flex items-center gap-3">
+                            <p className="text-sm text-slate-500">
+                                Status: <span className="font-semibold text-brand-blue">{entry?.status || "LOADING"}</span>
+                            </p>
+                            {entry?.scope?.is_shared && (
+                                <span className="px-2 py-0.5 bg-purple-100 text-purple-700 text-xs font-bold rounded border border-purple-200">
+                                    SHARED CHECKLIST
+                                </span>
+                            )}
+                            {scopeSubmitted && (
+                                <span className="px-2 py-0.5 bg-emerald-100 text-emerald-700 text-xs font-bold rounded border border-emerald-200">
+                                    SECTION SUBMITTED
+                                </span>
+                            )}
+                        </div>
+                    </div>
+                    <button onClick={onClose} className="p-2 hover:bg-slate-200 rounded-full transition-colors text-slate-500">
+                        <X size={24} />
+                    </button>
+                </div>
+
+                {/* Content */}
+                <div className="flex-1 overflow-y-auto p-6 space-y-8 bg-white">
+                    {loading ? (
+                        <div className="flex justify-center py-10">
+                            <div className="w-10 h-10 border-4 border-slate-200 border-t-brand-blue rounded-full animate-spin"></div>
+                        </div>
+                    ) : error ? (
+                        <div className="bg-red-50 border border-red-200 rounded-xl p-6">
+                            <div className="flex items-start gap-3">
+                                <AlertCircle className="text-red-500 flex-shrink-0 mt-0.5" size={20} />
+                                <div className="flex-1">
+                                    <p className="font-bold text-red-700 mb-1">Error</p>
+                                    <p className="text-sm text-red-600">{error}</p>
+                                </div>
+                            </div>
+                        </div>
+                    ) : (
+                        <>
+                            {template?.sections?.map((section: any, sectionIndex: number) => (
+                                <div key={sectionIndex} className="bg-slate-50/50 rounded-xl p-6 border border-slate-100">
+                                    <h3 className="text-lg font-bold text-slate-800 mb-6 pb-3 border-b border-slate-200">
+                                        {section.title}
+                                    </h3>
+
+                                    <div className="space-y-5">
+                                        {section.fields?.map((field: any) => {
+                                            const isInScope = isFieldInScope(field.field_key);
+                                            const disabled = !canEdit || !isInScope;
+
+                                            return (
+                                                <div key={field.field_key} className={`${!isInScope ? 'opacity-60' : ''}`}>
+                                                    <label className="block text-sm font-bold text-slate-700 mb-2 flex items-center gap-2">
+                                                        {field.label}
+                                                        {field.is_required && <span className="text-red-500">*</span>}
+                                                        {!isInScope && (
+                                                            <span className="ml-auto text-xs px-2 py-0.5 bg-slate-200 text-slate-600 rounded">
+                                                                Read-Only
+                                                            </span>
+                                                        )}
+                                                    </label>
+
+                                                    {field.field_type === 'TEXT' && (
+                                                        <input
+                                                            type="text"
+                                                            className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue outline-none transition-all"
+                                                            value={formData[field.field_key] || ''}
+                                                            onChange={(e) => handleFieldChange(field.field_key, e.target.value)}
+                                                            disabled={disabled}
+                                                        />
+                                                    )}
+
+                                                    {field.field_type === 'DROPDOWN' && (
+                                                        <select
+                                                            className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue outline-none transition-all bg-white"
+                                                            value={formData[field.field_key] || ''}
+                                                            onChange={(e) => handleFieldChange(field.field_key, e.target.value)}
+                                                            disabled={disabled}
+                                                        >
+                                                            <option value="">Select an option</option>
+                                                            {field.options_json && JSON.parse(field.options_json).map((opt: string) => (
+                                                                <option key={opt} value={opt}>{opt}</option>
+                                                            ))}
+                                                        </select>
+                                                    )}
+
+                                                    {field.field_type === 'MULTILINE' && (
+                                                        <textarea
+                                                            className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue outline-none transition-all h-24 resize-none"
+                                                            value={formData[field.field_key] || ''}
+                                                            onChange={(e) => handleFieldChange(field.field_key, e.target.value)}
+                                                            disabled={disabled}
+                                                        />
+                                                    )}
+
+                                                    {field.field_type === 'RANGE_DROPDOWN' && (
+                                                        <select
+                                                            className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue outline-none transition-all bg-white font-mono"
+                                                            value={formData[field.field_key] || ''}
+                                                            onChange={(e) => handleFieldChange(field.field_key, e.target.value)}
+                                                            disabled={disabled}
+                                                        >
+                                                            <option value="">Select Value</option>
+                                                            {field.options_json && JSON.parse(field.options_json).map((opt: any) => (
+                                                                <option key={opt} value={opt}>{opt}</option>
+                                                            ))}
+                                                        </select>
+                                                    )}
+
+                                                    {field.field_type === 'GRID' && (
+                                                        <ChecksheetGrid
+                                                            fieldKey={field.field_key}
+                                                            schemaJson={field.options_json}
+                                                            value={formData[field.field_key]}
+                                                            onChange={(val) => handleFieldChange(field.field_key, val)}
+                                                            disabled={disabled}
+                                                        />
+                                                    )}
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            ))}
+                        </>
+                    )}
+                </div>
+
+                {/* Footer */}
+                <div className="p-6 border-t border-slate-100 bg-white rounded-b-2xl flex justify-end gap-3">
+                    <button
+                        onClick={onClose}
+                        className="px-6 py-2.5 rounded-xl font-bold text-slate-500 hover:bg-slate-100 transition-colors"
+                        disabled={saving}
+                    >
+                        Close
+                    </button>
+                    {canEdit && (
+                        <>
+                            <button
+                                onClick={() => handleSubmit(true)}
+                                className="px-6 py-2.5 rounded-xl font-bold text-brand-blue bg-brand-blue/10 hover:bg-brand-blue/20 transition-colors flex items-center gap-2"
+                                disabled={saving}
+                            >
+                                <Save size={18} />
+                                Save Draft
+                            </button>
+                            <button
+                                onClick={() => handleSubmit(false)}
+                                className="px-8 py-2.5 rounded-xl font-bold text-white bg-brand-green-dark hover:bg-brand-green-light transition-colors flex items-center gap-2 shadow-lg shadow-brand-green-dark/20"
+                                disabled={saving}
+                            >
+                                <Send size={18} />
+                                {saving ? "Submitting..." : "Submit Checksheet"}
+                            </button>
+                        </>
+                    )}
+                </div>
+            </div>
+        </div>
+    );
+
+};
+
+export default ChecksheetForm;
+
+return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
+        <div className="bg-white rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col shadow-2xl">
+            {/* Header */}
+            <div className="p-6 border-b border-slate-100 flex justify-between items-center bg-slate-50/50 rounded-t-2xl">
+                <div>
+                    <h2 className="text-xl font-bold text-slate-800">
+                        {template?.name || "Checksheet"}
+                    </h2>
+                    <div className="flex items-center gap-3">
+                        <p className="text-sm text-slate-500">
+                            Status: <span className="font-semibold text-brand-blue">{entry?.status || "LOADING"}</span>
+                        </p>
+                        {entry?.scope?.is_shared && (
+                            <span className="px-2 py-0.5 bg-purple-100 text-purple-700 text-xs font-bold rounded border border-purple-200">
+                                SHARED CHECKLIST
+                            </span>
+                        )}
+                        {scopeSubmitted && (
+                            <span className="px-2 py-0.5 bg-emerald-100 text-emerald-700 text-xs font-bold rounded border border-emerald-200">
+                                SECTION SUBMITTED
+                            </span>
+                        )}
+                    </div>
+                </div>
+                <button onClick={onClose} className="p-2 hover:bg-slate-200 rounded-full transition-colors text-slate-500">
+                    <X size={24} />
+                </button>
+            </div>
+
+            {/* Content */}
+            <div className="flex-1 overflow-y-auto p-6 space-y-8 bg-white">
+                {loading ? (
+                    <div className="flex justify-center py-10">
+                        <div className="w-10 h-10 border-4 border-slate-200 border-t-brand-blue rounded-full animate-spin"></div>
+                    </div>
+                ) : (
+                    <>
+                        {error && (
+                            <div className="p-4 bg-red-50 text-red-600 rounded-xl flex items-center gap-2 mb-6">
+                                <AlertCircle size={20} />
+                                {error}
+                            </div>
+                        )}
+                        {template?.sections?.length === 0 && (
+                            <div className="text-center py-12 text-slate-500">
+                                Checklist template has no sections defined.
+                            </div>
+                        )}
+
+                        {template?.sections?.map((section: any) => (
+                            <div key={section.id} className="space-y-4">
+                                <h3 className="text-lg font-bold text-slate-700 border-l-4 border-brand-blue pl-3 py-1 bg-slate-50 rounded-r-lg">
+                                    {section.title}
+                                </h3>
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pl-4">
+                                    {section.fields?.map((field: any) => {
+                                        const inScope = isFieldInScope(field.field_key);
+                                        const disabled = !canEdit || !inScope;
+
+                                        // Optional: Show lock/dim for out of scope
+                                        const containerClass = inScope ? "" : "opacity-60 grayscale";
+
+                                        return (
+                                            <div key={field.field_key} className={`${field.field_type === 'GRID' || field.field_type === 'MULTILINE' ? 'col-span-1 md:col-span-2' : ''} ${containerClass} relative`}>
+                                                {!inScope && (
+                                                    <div className="absolute top-0 right-0 z-10">
+                                                        {/* Optional badge for read-only */}
+                                                    </div>
+                                                )}
+                                                <label className="block text-sm font-semibold text-slate-600 mb-1.5 flex justify-between">
+                                                    <span>{field.label} {field.is_required && <span className="text-red-500">*</span>}</span>
+                                                    {!inScope && <span className="text-xs text-slate-400 font-normal italic">Read Only</span>}
+                                                </label>
+
+                                                {/* Render Controls based on Type */}
+                                                {field.field_type === 'TEXT' && (
+                                                    <input
+                                                        type="text"
+                                                        className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue outline-none transition-all"
+                                                        value={formData[field.field_key] || ''}
+                                                        onChange={(e) => handleFieldChange(field.field_key, e.target.value)}
+                                                        disabled={disabled}
+                                                    />
+                                                )}
+
+                                                {field.field_type === 'NUMBER' && (
+                                                    <input
+                                                        type="number"
+                                                        className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue outline-none transition-all"
+                                                        value={formData[field.field_key] || ''}
+                                                        onChange={(e) => handleFieldChange(field.field_key, e.target.value)}
+                                                        disabled={disabled}
+                                                    />
+                                                )}
+
+                                                {field.field_type === 'BOOLEAN' && (
+                                                    <div className="flex gap-4">
+                                                        <label className="flex items-center gap-2 cursor-pointer">
+                                                            <input
+                                                                type="radio"
+                                                                name={field.field_key}
+                                                                checked={formData[field.field_key] === true}
+                                                                onChange={() => handleFieldChange(field.field_key, true)}
+                                                                disabled={disabled}
+                                                                className="w-4 h-4 text-brand-blue"
+                                                            />
+                                                            Yes
+                                                        </label>
+                                                        <label className="flex items-center gap-2 cursor-pointer">
+                                                            <input
+                                                                type="radio"
+                                                                name={field.field_key}
+                                                                checked={formData[field.field_key] === false}
+                                                                onChange={() => handleFieldChange(field.field_key, false)}
+                                                                disabled={disabled}
+                                                                className="w-4 h-4 text-brand-blue"
+                                                            />
+                                                            No
+                                                        </label>
+                                                    </div>
+                                                )}
+
+                                                {field.field_type === 'DROPDOWN' && (
+                                                    <select
+                                                        className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue outline-none transition-all bg-white"
+                                                        value={formData[field.field_key] || ''}
+                                                        onChange={(e) => handleFieldChange(field.field_key, e.target.value)}
+                                                        disabled={disabled}
+                                                    >
+                                                        <option value="">Select an option</option>
+                                                        {field.options_json && JSON.parse(field.options_json).map((opt: string) => (
+                                                            <option key={opt} value={opt}>{opt}</option>
+                                                        ))}
+                                                    </select>
+                                                )}
+
+                                                {field.field_type === 'MULTILINE' && (
+                                                    <textarea
+                                                        className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue outline-none transition-all h-24 resize-none"
+                                                        value={formData[field.field_key] || ''}
+                                                        onChange={(e) => handleFieldChange(field.field_key, e.target.value)}
+                                                        disabled={disabled}
+                                                    />
+                                                )}
+
+                                                {field.field_type === 'RANGE_DROPDOWN' && (
+                                                    <select
+                                                        className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-brand-blue/20 focus:border-brand-blue outline-none transition-all bg-white font-mono"
+                                                        value={formData[field.field_key] || ''}
+                                                        onChange={(e) => handleFieldChange(field.field_key, e.target.value)}
+                                                        disabled={disabled}
+                                                    >
+                                                        <option value="">Select Value</option>
+                                                        {field.options_json && JSON.parse(field.options_json).map((opt: any) => (
+                                                            <option key={opt} value={opt}>{opt}</option>
+                                                        ))}
+                                                    </select>
+                                                )}
+
+                                                {field.field_type === 'GRID' && (
+                                                    <ChecksheetGrid
+                                                        fieldKey={field.field_key}
+                                                        schemaJson={field.options_json}
+                                                        value={formData[field.field_key]}
+                                                        onChange={(val) => handleFieldChange(field.field_key, val)}
+                                                        disabled={disabled}
+                                                    />
+                                                )}
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+                        ))}
+                    </>
+                )}
+            </div>
+
+            {/* Footer */}
+            <div className="p-6 border-t border-slate-100 bg-white rounded-b-2xl flex justify-end gap-3">
+                <button
+                    onClick={onClose}
+                    className="px-6 py-2.5 rounded-xl font-bold text-slate-500 hover:bg-slate-100 transition-colors"
+                    disabled={saving}
+                >
+                    Close
+                </button>
+                {(canEdit) && (
+                    <>
+                        <button
+                            onClick={() => handleSubmit(true)}
+                            className="px-6 py-2.5 rounded-xl font-bold text-brand-blue bg-brand-blue/10 hover:bg-brand-blue/20 transition-colors flex items-center gap-2"
+                            disabled={saving}
+                        >
+                            <Save size={18} />
+                            Save Draft
+                        </button>
+                        <button
+                            onClick={() => handleSubmit(false)}
+                            className="px-8 py-2.5 rounded-xl font-bold text-white bg-brand-green-dark hover:bg-brand-green-light transition-colors flex items-center gap-2 shadow-lg shadow-brand-green-dark/20"
+                            disabled={saving}
+                        >
+                            <Send size={18} />
+                            {saving ? "Submitting..." : "Submit Checksheet"}
+                        </button>
+                    </>
+                )}
+            </div>
+        </div>
+    </div>
+);
+};
+
+export default ChecksheetForm;
